@@ -1,0 +1,2 @@
+# cmd.exe needs CRLF. Store and deliver .bat files unchanged.
+*.bat -text

@@ -9,9 +9,12 @@
 
     Default (one-click) run = DEEP, safe scope:
       temp / %temp% / system temp, browser caches (Chrome, Edge, Brave, Firefox,
-      Arc, Vivaldi, Opera/GX), GPU shader caches (NVIDIA/AMD/Intel), prefetch,
-      recent files, DNS, thumbnails, crash dumps, Windows Update cache, delivery
-      optimization, recycle bin, dev/AI/CLI caches, app caches, print queue, more.
+      Arc, Vivaldi, Opera/GX), recent files, DNS, crash dumps, Windows Update
+      cache, delivery optimization, recycle bin, dev/AI/CLI caches, app caches,
+      print queue, more. It ends with a read-only health report that shows what
+      else makes the laptop slow.
+    It keeps the small caches that make Windows fast (Prefetch, thumbnails, fonts,
+    shaders, Defender scan data). Only -Mode Full resets them.
     It deliberately SKIPS the destructive operations (DISM, event-log wipe,
     Windows.old, restore-point cleanup, SFC). Those remain available only via the
     explicit -Mode Full switch for advanced users running it manually.
@@ -22,9 +25,12 @@
 .PARAMETER Mode
     Advanced override. Quick, Deep, or Full. If omitted, runs Deep automatically
     (the one-click default). The desktop shortcut passes nothing, so it runs Deep.
+.PARAMETER DryRun
+    Preview only. Shows what the selected mode would delete and the space it would
+    free. Deletes nothing and does not stop services. Only the log file is written.
 .NOTES
     Author : Diwakar (github.com/Diwak4r)
-    Version: 3.0.0
+    Version: 3.1.0
     Safe   : Never touches System32, WinSxS, registry hives, credentials, boot files
 
     DISCLAIMER: This tool is provided "AS IS", without warranty of any kind. It
@@ -35,22 +41,28 @@
 
 param(
     [ValidateSet("Quick", "Deep", "Full")]
-    [string]$Mode
+    [string]$Mode,
+    [switch]$DryRun
 )
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
-$Script:Version          = "3.0.0"
-$Script:LogDir           = Join-Path $env:USERPROFILE "Desktop\CleanerLogs"
+$Script:Version          = "3.1.0"
+# GetFolderPath also finds a Desktop that OneDrive moved
+$Script:DesktopDir       = [Environment]::GetFolderPath('Desktop')
+if (-not $Script:DesktopDir) { $Script:DesktopDir = Join-Path $env:USERPROFILE "Desktop" }
+$Script:LogDir           = Join-Path $Script:DesktopDir "CleanerLogs"
 $Script:Timestamp        = Get-Date -Format "yyyy-MM-dd_HHmmss"
 $Script:LogFile          = Join-Path $Script:LogDir "SystemCleaner_$($Script:Timestamp).log"
 $Script:TotalBytesFreed  = [long]0
 $Script:CategoryResults  = [System.Collections.ArrayList]::new()
 $Script:Errors           = [System.Collections.ArrayList]::new()
 $Script:StartTime        = Get-Date
-$Script:DriveFreeBefore  = (Get-PSDrive C).Free
+$Script:SysDrive         = $env:SystemDrive.TrimEnd(':')
+$Script:ServiceFailed    = $false
+$Script:DriveFreeBefore  = (Get-PSDrive $Script:SysDrive).Free
 
 # ============================================================================
 # LOGGING and OUTPUT HELPERS
@@ -68,7 +80,7 @@ function Initialize-Log {
   Computer: $env:COMPUTERNAME
   User    : $env:USERNAME
   OS      : $((Get-CimInstance Win32_OperatingSystem).Caption)
-  Mode    : $Mode
+  Mode    : $Mode$(if ($DryRun) { " (PREVIEW - nothing deleted)" })
 ================================================================================
 
 "@
@@ -110,10 +122,32 @@ function Write-Status {
     if ($BytesFreed -gt 0) {
         $sizeStr = "  ($(Format-Size $BytesFreed))"
     }
+    if ($DryRun -and $Status -eq "OK") {
+        $color = "Magenta"
+        $prefix = "[DRY] "
+        if ($BytesFreed -gt 0) { $sizeStr = "  (would free $(Format-Size $BytesFreed))" }
+    }
 
     Write-Host "   $prefix " -ForegroundColor $color -NoNewline
     Write-Host "$Message$sizeStr"
     Write-Log "$prefix $Message$sizeStr" $Status
+}
+
+function Skip-InDryRun {
+    <# For steps that cannot be previewed. Returns $true when the step must not run. #>
+    param([string]$Name)
+    if (-not $DryRun) { return $false }
+    Write-Status "$Name - not run in preview" "SKIP"
+    return $true
+}
+
+function Test-NativeSuccess {
+    <# Checks the exit code of the last native command. Records a failure. #>
+    param([string]$Name, [int[]]$OkCodes = @(0))
+    $code = $LASTEXITCODE
+    if ($OkCodes -contains $code) { return $true }
+    [void]$Script:Errors.Add("$Name failed (exit code $code)")
+    return $false
 }
 
 function Write-SectionHeader {
@@ -132,15 +166,22 @@ function Format-Size {
     return "$Bytes B"
 }
 
+function Format-Duration {
+    param([TimeSpan]$Duration)
+    $text = "$($Duration.Minutes)m $($Duration.Seconds)s"
+    if ($Duration.TotalHours -ge 1) { $text = "$([math]::Floor($Duration.TotalHours))h $text" }
+    return $text
+}
+
 # ============================================================================
 # SPACE MEASUREMENT HELPERS
 # ============================================================================
 
 function Get-FolderSize {
     param([string]$Path)
-    if (-not (Test-Path $Path)) { return 0 }
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
     try {
-        $size = (Get-ChildItem -Path $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
+        $size = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
                  Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
         if ($null -eq $size) { return 0 }
         return [long]$size
@@ -174,6 +215,27 @@ function Add-CategoryResult {
 # CLEANING HELPERS
 # ============================================================================
 
+function Remove-Target {
+    <# Deletes one file or folder. Returns the bytes freed (or, with -DryRun, the
+       bytes that a real run would try to free). Locked items are skipped. #>
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return [long]0 }
+    $size = [long]0
+    $isDir = $false
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        $isDir = $item.PSIsContainer
+        $size = if ($isDir) { [long](Get-FolderSize $Path) } else { [long]$item.Length }
+        if ($DryRun) { return $size }
+        Remove-Item -LiteralPath $Path -Recurse:$isDir -Force -ErrorAction Stop
+        return $size
+    } catch {
+        # Locked or in use. A folder can be partly deleted: count only what is gone.
+        if ($isDir) { return [long][math]::Max(0, $size - (Get-FolderSize $Path)) }
+        return [long]0
+    }
+}
+
 function Remove-FolderContents {
     param(
         [string]$Path,
@@ -185,18 +247,7 @@ function Remove-FolderContents {
     try {
         $items = Get-ChildItem -Path $Path -Filter $Filter -Recurse:$Recurse -Force -ErrorAction SilentlyContinue
         foreach ($item in $items) {
-            try {
-                if ($item.PSIsContainer) {
-                    $dirSize = Get-FolderSize $item.FullName
-                    Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction Stop
-                    $freed += $dirSize
-                } else {
-                    $freed += $item.Length
-                    Remove-Item -Path $item.FullName -Force -ErrorAction Stop
-                }
-            } catch {
-                # Item locked or in use - skip silently
-            }
+            $freed += Remove-Target $item.FullName
         }
     } catch {
         # Folder inaccessible - skip
@@ -208,43 +259,27 @@ function Remove-PathContents {
     <# Deletes all files and subdirectories inside a folder. Returns bytes freed. #>
     param([string]$Path)
     $freed = [long]0
-    if (-not (Test-Path $Path)) { return $freed }
-    try {
-        # Files
-        Get-ChildItem -Path $Path -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try {
-                $freed += $_.Length
-                Remove-Item $_.FullName -Force -ErrorAction Stop
-            } catch { $freed -= $_.Length }
-        }
-        # Subdirectories
-        Get-ChildItem -Path $Path -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try {
-                $dirSize = Get-FolderSize $_.FullName
-                Remove-Item $_.FullName -Recurse -Force -ErrorAction Stop
-                $freed += $dirSize
-            } catch {}
-        }
-    } catch {}
+    if (-not (Test-Path -LiteralPath $Path)) { return $freed }
+    Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $freed += Remove-Target $_.FullName
+    }
     return $freed
 }
 
 function Stop-ServiceSafe {
+    <# Returns $true when the service was running, so the caller must start it again. #>
     param([string]$Name)
+    if ($DryRun) { return $false }
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -ne 'Running') { return $false }
     try {
-        $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -eq 'Running') {
-            Stop-Service -Name $Name -Force -ErrorAction Stop
-            $timeout = 0
-            while ((Get-Service $Name).Status -ne 'Stopped' -and $timeout -lt 15) {
-                Start-Sleep -Seconds 1; $timeout++
-            }
-            return $true
+        Stop-Service -Name $Name -Force -ErrorAction Stop
+        $timeout = 0
+        while ((Get-Service $Name).Status -ne 'Stopped' -and $timeout -lt 15) {
+            Start-Sleep -Seconds 1; $timeout++
         }
-        return $false
-    } catch {
-        return $false
-    }
+    } catch {}
+    return $true
 }
 
 function Start-ServiceSafe {
@@ -254,7 +289,10 @@ function Start-ServiceSafe {
         if ($svc -and $svc.Status -ne 'Running') {
             Start-Service -Name $Name -ErrorAction Stop
         }
-    } catch {}
+    } catch {
+        $Script:ServiceFailed = $true
+        [void]$Script:Errors.Add("Service $Name did not restart")
+    }
 }
 
 # ============================================================================
@@ -295,7 +333,7 @@ function Show-Banner {
     $os = (Get-CimInstance Win32_OperatingSystem)
     $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
     $ramGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-    $disk = Get-PSDrive C
+    $disk = Get-PSDrive $Script:SysDrive
     $diskTotal = [math]::Round(($disk.Used + $disk.Free) / 1GB, 1)
     $diskFree = [math]::Round($disk.Free / 1GB, 1)
     $diskUsedPct = [math]::Round(($disk.Used / ($disk.Used + $disk.Free)) * 100, 1)
@@ -324,7 +362,7 @@ function Show-Banner {
     Write-Host "RAM    : $("$ramGB GB".PadRight(50))" -ForegroundColor Gray -NoNewline
     Write-Host "|" -ForegroundColor Cyan
     Write-Host "  |  " -ForegroundColor Cyan -NoNewline
-    Write-Host "Disk C : $("$diskFree GB free / $diskTotal GB ($diskUsedPct% used)".PadRight(50))" -ForegroundColor Gray -NoNewline
+    Write-Host "Disk $($Script:SysDrive) : $("$diskFree GB free / $diskTotal GB ($diskUsedPct% used)".PadRight(50))" -ForegroundColor Gray -NoNewline
     Write-Host "|" -ForegroundColor Cyan
     Write-Host "  |  " -ForegroundColor Cyan -NoNewline
     Write-Host "Uptime : $($uptimeStr.PadRight(50))" -ForegroundColor Gray -NoNewline
@@ -492,15 +530,15 @@ function Clean-ThumbnailIconCache {
     $explorerDir = Join-Path $env:LOCALAPPDATA "Microsoft\Windows\Explorer"
     if (Test-Path $explorerDir) {
         Get-ChildItem -Path $explorerDir -Filter "thumbcache_*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+            $freed += Remove-Target $_.FullName
         }
         Get-ChildItem -Path $explorerDir -Filter "iconcache_*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+            $freed += Remove-Target $_.FullName
         }
     }
     $iconDb = Join-Path $env:LOCALAPPDATA "IconCache.db"
     if (Test-Path $iconDb) {
-        try { $freed += (Get-Item $iconDb -Force).Length; Remove-Item $iconDb -Force -ErrorAction Stop } catch {}
+        $freed += Remove-Target $iconDb
     }
     if ($freed -gt 0) {
         Write-Status "Thumbnail and icon cache cleared" "OK" $freed
@@ -563,7 +601,7 @@ function Clean-PrintSpoolerQueue {
     try {
         foreach ($ext in @("*.SPL", "*.SHD")) {
             Get-ChildItem -Path $spoolPath -Filter $ext -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+                $freed += Remove-Target $_.FullName
             }
         }
     } finally {
@@ -579,14 +617,12 @@ function Clean-PrintSpoolerQueue {
 }
 
 function Clean-RecentFiles {
+    # Shortcuts only. The AutomaticDestinations and CustomDestinations subfolders
+    # hold pinned Quick Access folders and pinned jump list items: never delete them.
     $freed = [long]0
-    $recentPaths = @(
-        (Join-Path $env:APPDATA "Microsoft\Windows\Recent"),
-        (Join-Path $env:APPDATA "Microsoft\Windows\Recent\AutomaticDestinations"),
-        (Join-Path $env:APPDATA "Microsoft\Windows\Recent\CustomDestinations")
-    )
-    foreach ($p in $recentPaths) {
-        $freed += Remove-PathContents $p
+    $recent = Join-Path $env:APPDATA "Microsoft\Windows\Recent"
+    Get-ChildItem -Path $recent -File -Filter "*.lnk" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $freed += Remove-Target $_.FullName
     }
     if ($freed -gt 0) {
         Write-Status "Recent files list cleared" "OK" $freed
@@ -619,14 +655,15 @@ function Clean-DownloadedProgramFiles {
 }
 
 function Invoke-DNSFlush {
+    if (Skip-InDryRun "DNS cache flush") { return }
     try {
-        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        Clear-DnsClientCache -ErrorAction Stop
         Write-Status "DNS cache flushed" "OK"
     } catch {
-        try {
-            ipconfig /flushdns | Out-Null
+        ipconfig /flushdns 2>$null | Out-Null
+        if (Test-NativeSuccess "DNS flush") {
             Write-Status "DNS cache flushed (ipconfig)" "OK"
-        } catch {
+        } else {
             Write-Status "DNS flush failed" "FAIL"
         }
     }
@@ -634,6 +671,7 @@ function Invoke-DNSFlush {
 }
 
 function Clear-ClipboardData {
+    if (Skip-InDryRun "Clipboard clear") { return }
     try {
         Set-Clipboard -Value $null -ErrorAction SilentlyContinue
         Write-Status "Clipboard cleared" "OK"
@@ -650,7 +688,7 @@ function Clean-NotificationDB {
         foreach ($f in @("wpndatabase.db-wal", "wpndatabase.db-shm")) {
             $fp = Join-Path $notifDir $f
             if (Test-Path $fp) {
-                try { $freed += (Get-Item $fp -Force).Length; Remove-Item $fp -Force -ErrorAction Stop } catch {}
+                $freed += Remove-Target $fp
             }
         }
     }
@@ -671,7 +709,7 @@ function Clean-PrefetchFiles {
     $freed = [long]0
     if (Test-Path $path) {
         Get-ChildItem -Path $path -Filter "*.pf" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+            $freed += Remove-Target $_.FullName
         }
     }
     if ($freed -gt 0) {
@@ -687,10 +725,12 @@ function Clean-WindowsUpdateCache {
     $wasRunning = Stop-ServiceSafe "wuauserv"
     $bitsWas = Stop-ServiceSafe "bits"
 
-    $freed = Remove-PathContents $path
-
-    if ($bitsWas) { Start-ServiceSafe "bits" }
-    if ($wasRunning) { Start-ServiceSafe "wuauserv" }
+    try {
+        $freed = Remove-PathContents $path
+    } finally {
+        if ($bitsWas) { Start-ServiceSafe "bits" }
+        if ($wasRunning) { Start-ServiceSafe "wuauserv" }
+    }
 
     if ($freed -gt 0) {
         Write-Status "Windows Update cache cleaned" "OK" $freed
@@ -724,10 +764,10 @@ function Clean-WindowsLogs {
     foreach ($p in $logPaths) {
         if (Test-Path $p) {
             Get-ChildItem -Path $p -Filter "*.log" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+                $freed += Remove-Target $_.FullName
             }
             Get-ChildItem -Path $p -Filter "*.cab" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+                $freed += Remove-Target $_.FullName
             }
         }
     }
@@ -735,7 +775,7 @@ function Clean-WindowsLogs {
     foreach ($f in @("setupact.log", "setuperr.log")) {
         $fp = Join-Path $env:SystemRoot $f
         if (Test-Path $fp) {
-            try { $freed += (Get-Item $fp -Force).Length; Remove-Item $fp -Force -ErrorAction Stop } catch {}
+            $freed += Remove-Target $fp
         }
     }
     if ($freed -gt 0) {
@@ -750,7 +790,7 @@ function Clean-MemoryDumps {
     $freed = [long]0
     $dmp = Join-Path $env:SystemRoot "MEMORY.DMP"
     if (Test-Path $dmp) {
-        try { $freed += (Get-Item $dmp -Force).Length; Remove-Item $dmp -Force -ErrorAction Stop } catch {}
+        $freed += Remove-Target $dmp
     }
     $miniDir = Join-Path $env:SystemRoot "Minidump"
     $freed += Remove-PathContents $miniDir
@@ -766,11 +806,21 @@ function Clean-MemoryDumps {
 }
 
 function Clean-RecycleBin {
+    if ($DryRun) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $size = [long]0
+        foreach ($drive in (Get-PSDrive -PSProvider FileSystem)) {
+            $size += Get-FolderSize (Join-Path $drive.Root "`$Recycle.Bin\$sid")
+        }
+        Write-Status "Recycle Bin" "OK" $size
+        Add-CategoryResult "Recycle Bin" $size
+        return
+    }
     try {
-        $sizeBefore = (Get-PSDrive C).Free
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
         Clear-RecycleBin -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
-        $sizeAfter = (Get-PSDrive C).Free
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
         if ($freed -gt 0) {
             Write-Status "Recycle Bin emptied" "OK" $freed
@@ -788,12 +838,15 @@ function Clean-FontCache {
     $freed = [long]0
     $fontCachePath = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Local\FontCache"
     $wasRunning = Stop-ServiceSafe "FontCache"
-    $freed += Remove-PathContents $fontCachePath
-    $fc3 = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Local\FontCache-S*"
-    Get-ChildItem $fc3 -ErrorAction SilentlyContinue | ForEach-Object {
-        $freed += Remove-PathContents $_.FullName
+    try {
+        $freed += Remove-PathContents $fontCachePath
+        $fc3 = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Local\FontCache-S*"
+        Get-ChildItem $fc3 -ErrorAction SilentlyContinue | ForEach-Object {
+            $freed += Remove-PathContents $_.FullName
+        }
+    } finally {
+        if ($wasRunning) { Start-ServiceSafe "FontCache" }
     }
-    if ($wasRunning) { Start-ServiceSafe "FontCache" }
     if ($freed -gt 0) {
         Write-Status "Font cache cleaned" "OK" $freed
     } else {
@@ -803,11 +856,12 @@ function Clean-FontCache {
 }
 
 function Clean-WindowsStoreCache {
+    if (Skip-InDryRun "Windows Store cache reset") { return }
     try {
-        $sizeBefore = (Get-PSDrive C).Free
-        Start-Process "wsreset.exe" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
+        Start-Process "wsreset.exe" -WindowStyle Hidden -Wait -ErrorAction Stop
         Start-Sleep -Seconds 2
-        $sizeAfter = (Get-PSDrive C).Free
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
         Write-Status "Windows Store cache reset" "OK" $freed
         Add-CategoryResult "Windows Store Cache" $freed
@@ -829,7 +883,7 @@ function Clean-DefenderScanData {
     $scanDir = Join-Path $env:ProgramData "Microsoft\Windows Defender\Scans"
     if (Test-Path $scanDir) {
         Get-ChildItem -Path $scanDir -Filter "mpcache-*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            try { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction Stop } catch {}
+            $freed += Remove-Target $_.FullName
         }
     }
     if ($freed -gt 0) {
@@ -841,9 +895,14 @@ function Clean-DefenderScanData {
 }
 
 function Clean-BITSCache {
+    if (Skip-InDryRun "BITS transfer cache reset") { return }
     try {
         $null = bitsadmin /reset /allusers 2>$null
-        Write-Status "BITS transfer cache reset" "OK"
+        if (Test-NativeSuccess "BITS reset") {
+            Write-Status "BITS transfer cache reset" "OK"
+        } else {
+            Write-Status "BITS transfer cache reset failed" "FAIL"
+        }
     } catch {
         Write-Status "BITS cache - skipped" "SKIP"
     }
@@ -851,13 +910,18 @@ function Clean-BITSCache {
 }
 
 function Invoke-SSDTrim {
+    if (Skip-InDryRun "SSD TRIM") { return }
     try {
-        Optimize-Volume -DriveLetter C -ReTrim -ErrorAction SilentlyContinue
+        Optimize-Volume -DriveLetter $Script:SysDrive -ReTrim -ErrorAction Stop
         Write-Status "SSD TRIM optimization complete" "OK"
     } catch {
         try {
-            defrag C: /O 2>$null | Out-Null
-            Write-Status "SSD TRIM optimization complete (defrag)" "OK"
+            defrag "$($Script:SysDrive):" /O 2>$null | Out-Null
+            if (Test-NativeSuccess "SSD TRIM") {
+                Write-Status "SSD TRIM optimization complete (defrag)" "OK"
+            } else {
+                Write-Status "SSD TRIM failed" "FAIL"
+            }
         } catch {
             Write-Status "SSD TRIM - skipped" "SKIP"
         }
@@ -870,12 +934,27 @@ function Invoke-SSDTrim {
 function Clean-DeveloperCaches {
     $totalFreed = [long]0
 
-    # npm cache
-    $npmCache = Join-Path $env:APPDATA "npm-cache"
-    if (Test-Path $npmCache) {
-        $freed = Remove-PathContents $npmCache
-        if ($freed -gt 0) { Write-Status "npm cache cleaned" "OK" $freed }
-        $totalFreed += $freed
+    # npm cache (current default is LOCALAPPDATA; old npm versions used APPDATA)
+    foreach ($npmCache in @((Join-Path $env:LOCALAPPDATA "npm-cache"), (Join-Path $env:APPDATA "npm-cache"))) {
+        if (Test-Path $npmCache) {
+            $freed = Remove-PathContents $npmCache
+            if ($freed -gt 0) { Write-Status "npm cache cleaned" "OK" $freed }
+            $totalFreed += $freed
+        }
+    }
+
+    # Electron download caches and Go build cache
+    $buildCaches = @(
+        @{ Name = "Electron";         Path = (Join-Path $env:LOCALAPPDATA "electron\Cache") },
+        @{ Name = "electron-builder"; Path = (Join-Path $env:LOCALAPPDATA "electron-builder\Cache") },
+        @{ Name = "Go build";         Path = (Join-Path $env:LOCALAPPDATA "go-build") }
+    )
+    foreach ($c in $buildCaches) {
+        if (Test-Path $c.Path) {
+            $freed = Remove-PathContents $c.Path
+            if ($freed -gt 0) { Write-Status "$($c.Name) cache cleaned" "OK" $freed }
+            $totalFreed += $freed
+        }
     }
 
     # pip cache
@@ -945,9 +1024,13 @@ function Clean-DeveloperCaches {
 function Clean-AICliCaches {
     $totalFreed = [long]0
 
-    # Hugging Face hub cache (datasets + model blobs; safe to re-download)
+    # Hugging Face caches (safe to re-download). Never clean the parent folder:
+    # .cache\huggingface also holds the login files "token" and "stored_tokens".
     $hfPaths = @(
-        (Join-Path $env:USERPROFILE ".cache\huggingface"),
+        (Join-Path $env:USERPROFILE ".cache\huggingface\hub"),
+        (Join-Path $env:USERPROFILE ".cache\huggingface\datasets"),
+        (Join-Path $env:USERPROFILE ".cache\huggingface\xet"),
+        (Join-Path $env:USERPROFILE ".cache\huggingface\assets"),
         (Join-Path $env:USERPROFILE ".cache\torch"),
         (Join-Path $env:USERPROFILE ".cache\claude"),
         (Join-Path $env:USERPROFILE ".cache\puppeteer"),
@@ -1067,23 +1150,24 @@ function Clean-ApplicationCaches {
         }
     }
 
-    # Microsoft Teams (new version)
-    $teamsNewCache = Join-Path $env:LOCALAPPDATA "Packages\MSTeams_*\LocalCache"
-    Get-Item $teamsNewCache -ErrorAction SilentlyContinue | ForEach-Object {
-        $freed = Remove-PathContents $_.FullName
-        if ($freed -gt 0) {
-            Write-Status "Teams cache cleaned" "OK" $freed
-            $totalFreed += $freed
+    # Microsoft Teams (new version). Cache folders only: the rest of LocalCache
+    # holds the sign-in and settings.
+    $teamsNewFreed = [long]0
+    foreach ($d in @("Cache", "Code Cache", "GPUCache")) {
+        $teamsNewCache = Join-Path $env:LOCALAPPDATA "Packages\MSTeams_*\LocalCache\Microsoft\MSTeams\EBWebView\*\$d"
+        Get-Item $teamsNewCache -ErrorAction SilentlyContinue | ForEach-Object {
+            $teamsNewFreed += Remove-PathContents $_.FullName
         }
+    }
+    if ($teamsNewFreed -gt 0) {
+        Write-Status "Teams cache cleaned" "OK" $teamsNewFreed
+        $totalFreed += $teamsNewFreed
     }
     # Microsoft Teams (old version)
     $teamsOldPaths = @(
         (Join-Path $env:APPDATA "Microsoft\Teams\Cache"),
         (Join-Path $env:APPDATA "Microsoft\Teams\blob_storage"),
-        (Join-Path $env:APPDATA "Microsoft\Teams\databases"),
         (Join-Path $env:APPDATA "Microsoft\Teams\GPUCache"),
-        (Join-Path $env:APPDATA "Microsoft\Teams\IndexedDB"),
-        (Join-Path $env:APPDATA "Microsoft\Teams\Local Storage"),
         (Join-Path $env:APPDATA "Microsoft\Teams\tmp")
     )
     $teamsFreed = [long]0
@@ -1128,8 +1212,9 @@ function Clean-ApplicationCaches {
         }
     }
 
-    # Electron app caches (Cursor, Slack, WhatsApp, Postman, Obsidian)
+    # Electron app caches (Claude, Cursor, Slack, WhatsApp, Postman, Obsidian)
     $electronApps = @(
+        @{ Name = "Claude";    Base = (Join-Path $env:APPDATA "Claude");   Dirs = @("Cache", "Code Cache", "GPUCache") },
         @{ Name = "Cursor";    Base = (Join-Path $env:APPDATA "Cursor");   Dirs = @("Cache", "CachedData", "Code Cache", "GPUCache", "logs") },
         @{ Name = "Slack";     Base = (Join-Path $env:APPDATA "Slack");    Dirs = @("Cache", "Code Cache", "GPUCache", "Service Worker\CacheStorage") },
         @{ Name = "WhatsApp";  Base = (Join-Path $env:LOCALAPPDATA "WhatsApp"); Dirs = @("Cache", "Code Cache", "GPUCache") },
@@ -1159,11 +1244,18 @@ function Clean-ApplicationCaches {
 # ============================================================================
 
 function Invoke-DISMCleanup {
+    if (Skip-InDryRun "DISM component cleanup") { return }
     Write-Status "Running DISM component cleanup (this may take a few minutes)..." "INFO"
     try {
-        $sizeBefore = (Get-PSDrive C).Free
-        $result = Dism.exe /Online /Cleanup-Image /StartComponentCleanup 2>$null
-        $sizeAfter = (Get-PSDrive C).Free
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
+        $null = Dism.exe /Online /Cleanup-Image /StartComponentCleanup 2>$null
+        # 3010 = success, restart required
+        if (-not (Test-NativeSuccess "DISM cleanup" @(0, 3010))) {
+            Write-Status "DISM cleanup failed" "FAIL"
+            Add-CategoryResult "DISM Component Cleanup" 0 "FAIL"
+            return
+        }
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
         Write-Status "DISM component cleanup complete" "OK" $freed
         Add-CategoryResult "DISM Component Cleanup" $freed
@@ -1175,17 +1267,42 @@ function Invoke-DISMCleanup {
 }
 
 function Clean-EventLogs {
-    Write-Status "Clearing old event logs..." "INFO"
+    if (Skip-InDryRun "Event log clear") { return }
+    Write-Host ""
+    Write-Host "  [!] Clear ALL Windows event logs?" -ForegroundColor Yellow
+    Write-Host "      This removes the full history, including recent and security records." -ForegroundColor DarkYellow
+    Write-Host "      [Y] Yes  [N] No: " -ForegroundColor White -NoNewline
+    $confirm = Read-Host
+    if ($confirm -notin @("Y", "y", "Yes", "yes")) {
+        Write-Status "Event logs - skipped by user" "SKIP"
+        Add-CategoryResult "Event Logs" 0 "SKIP"
+        return
+    }
+
     try {
-        $sizeBefore = (Get-PSDrive C).Free
-        $logs = wevtutil el 2>$null
-        foreach ($log in $logs) {
-            try { wevtutil cl "$log" 2>$null | Out-Null } catch {}
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
+        $logs = @(wevtutil el 2>$null)
+        if (-not (Test-NativeSuccess "Event log list")) {
+            Write-Status "Event log cleanup failed" "FAIL"
+            Add-CategoryResult "Event Logs" 0 "FAIL"
+            return
         }
-        $sizeAfter = (Get-PSDrive C).Free
+        $cleared = 0
+        foreach ($log in $logs) {
+            wevtutil cl "$log" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $cleared++ }
+        }
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
-        Write-Status "Event logs cleared" "OK" $freed
-        Add-CategoryResult "Event Logs" $freed
+        # Windows protects some logs, so a partial result is normal.
+        if ($cleared -gt 0) {
+            Write-Status "Event logs cleared: $cleared of $($logs.Count)" "OK" $freed
+            Add-CategoryResult "Event Logs" $freed
+        } else {
+            [void]$Script:Errors.Add("No event log could be cleared")
+            Write-Status "Event log cleanup failed" "FAIL"
+            Add-CategoryResult "Event Logs" 0 "FAIL"
+        }
     } catch {
         Write-Status "Event log cleanup failed" "FAIL"
         Add-CategoryResult "Event Logs" 0 "FAIL"
@@ -1201,6 +1318,11 @@ function Clean-WindowsOld {
     }
 
     $size = Get-FolderSize $path
+    if ($DryRun) {
+        Write-Status "Windows.old (a real run asks first)" "OK" $size
+        Add-CategoryResult "Windows.old" $size
+        return
+    }
     Write-Host ""
     Write-Host "  [!] Found Windows.old ($(Format-Size $size)). Remove it?" -ForegroundColor Yellow
     Write-Host "      This removes the ability to roll back to a previous Windows version." -ForegroundColor DarkYellow
@@ -1234,6 +1356,7 @@ function Clean-WindowsUpgradeLeftovers {
         if (Test-Path $p) {
             try {
                 $size = Get-FolderSize $p
+                if ($DryRun) { $freed += $size; continue }
                 takeown /f $p /r /d y 2>$null | Out-Null
                 icacls $p /grant "Administrators:F" /t 2>$null | Out-Null
                 Remove-Item -Path $p -Recurse -Force -ErrorAction Stop
@@ -1264,6 +1387,7 @@ function Clean-InstallerPatchCache {
 }
 
 function Invoke-CleanmgrAutomated {
+    if (Skip-InDryRun "Windows Disk Cleanup") { return }
     Write-Status "Running Windows Disk Cleanup (automated)..." "INFO"
     try {
         $volumeCaches = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
@@ -1303,30 +1427,38 @@ function Invoke-CleanmgrAutomated {
             }
         }
 
-        $sizeBefore = (Get-PSDrive C).Free
-        Start-Process "cleanmgr.exe" -ArgumentList "/sagerun:200" -Wait -WindowStyle Hidden -ErrorAction Stop
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
+        $proc = Start-Process "cleanmgr.exe" -ArgumentList "/sagerun:200" -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        if ($proc.ExitCode -ne 0) { throw "cleanmgr exit code $($proc.ExitCode)" }
         Start-Sleep -Seconds 2
-        $sizeAfter = (Get-PSDrive C).Free
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
         Write-Status "Disk Cleanup complete" "OK" $freed
         Add-CategoryResult "Windows Disk Cleanup" $freed
     } catch {
-        Write-Status "Disk Cleanup failed to run" "WARN"
+        [void]$Script:Errors.Add("Disk Cleanup failed: $($_.Exception.Message)")
+        Write-Status "Disk Cleanup failed" "FAIL"
         Add-CategoryResult "Windows Disk Cleanup" 0 "FAIL"
     }
 }
 
 function Clean-OldRestorePoints {
+    if (Skip-InDryRun "Old restore point removal") { return }
     try {
-        $shadows = vssadmin list shadows 2>$null
-        if ($shadows -match "No items found") {
-            Write-Status "Restore points - none found" "SKIP"
+        $volume = Get-CimInstance Win32_Volume -Filter "DriveLetter='$($Script:SysDrive):'" -ErrorAction Stop
+        $shadows = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop |
+                     Where-Object { $_.VolumeName -eq $volume.DeviceID } |
+                     Sort-Object InstallDate -Descending)
+        # Everything except the latest one
+        $old = @($shadows | Select-Object -Skip 1)
+        if ($old.Count -eq 0) {
+            Write-Status "Restore points - no old ones found" "SKIP"
             Add-CategoryResult "Old Restore Points" 0 "SKIP"
             return
         }
 
         Write-Host ""
-        Write-Host "  [!] Delete old System Restore points (keeps the latest)?" -ForegroundColor Yellow
+        Write-Host "  [!] Delete $($old.Count) old System Restore point(s) (keeps the latest)?" -ForegroundColor Yellow
         Write-Host "      This saves space but removes rollback options." -ForegroundColor DarkYellow
         Write-Host "      [Y] Yes  [N] No: " -ForegroundColor White -NoNewline
         $confirm = Read-Host
@@ -1336,23 +1468,35 @@ function Clean-OldRestorePoints {
             return
         }
 
-        $sizeBefore = (Get-PSDrive C).Free
-        vssadmin delete shadows /for=C: /oldest /quiet 2>$null | Out-Null
-        $sizeAfter = (Get-PSDrive C).Free
+        $sizeBefore = (Get-PSDrive $Script:SysDrive).Free
+        $failed = 0
+        foreach ($shadow in $old) {
+            vssadmin delete shadows "/shadow=$($shadow.ID)" /quiet 2>$null | Out-Null
+            if (-not (Test-NativeSuccess "Restore point removal")) { $failed++ }
+        }
+        $sizeAfter = (Get-PSDrive $Script:SysDrive).Free
         $freed = [math]::Max(0, $sizeAfter - $sizeBefore)
-        Write-Status "Old restore points removed (kept latest)" "OK" $freed
-        Add-CategoryResult "Old Restore Points" $freed
+        if ($failed -gt 0) {
+            Write-Status "Restore points: $failed of $($old.Count) not removed" "FAIL" $freed
+            Add-CategoryResult "Old Restore Points" $freed "FAIL"
+        } else {
+            Write-Status "Old restore points removed (kept latest)" "OK" $freed
+            Add-CategoryResult "Old Restore Points" $freed
+        }
     } catch {
+        [void]$Script:Errors.Add("Restore point cleanup failed")
         Write-Status "Restore point cleanup - failed" "FAIL"
         Add-CategoryResult "Old Restore Points" 0 "FAIL"
     }
 }
 
 function Invoke-SystemFileCheck {
+    if (Skip-InDryRun "System File Checker") { return }
     Write-Status "Running System File Checker (sfc /scannow)... this takes a few minutes" "INFO"
     try {
         $result = sfc /scannow 2>$null
-        $resultStr = $result | Out-String
+        # sfc writes UTF-16, so the captured text contains null characters
+        $resultStr = ($result | Out-String) -replace "`0", ""
         if ($resultStr -match "did not find any integrity violations") {
             Write-Status "SFC complete - no integrity issues found" "OK"
         } elseif ($resultStr -match "successfully repaired") {
@@ -1367,6 +1511,7 @@ function Invoke-SystemFileCheck {
 }
 
 function Invoke-ExplorerRestart {
+    if (Skip-InDryRun "Explorer restart") { return }
     try {
         Write-Status "Restarting Explorer for cache refresh..." "INFO"
         Stop-Process -Name "explorer" -Force -ErrorAction SilentlyContinue
@@ -1384,8 +1529,7 @@ function Invoke-ExplorerRestart {
 # ============================================================================
 
 function Invoke-QuickClean {
-    $steps = 11
-    $i = 0
+    $steps = 9
 
     Write-Host ""
     Write-Host "  ==========================================================" -ForegroundColor Green
@@ -1393,133 +1537,131 @@ function Invoke-QuickClean {
     Write-Host "  ==========================================================" -ForegroundColor Green
 
     Write-SectionHeader "1/$steps" "User Temp Files"
-    $i++; Clean-UserTemp
+    Clean-UserTemp
 
     Write-SectionHeader "2/$steps" "System Temp Files"
-    $i++; Clean-SystemTemp
+    Clean-SystemTemp
 
     Write-SectionHeader "3/$steps" "Browser Caches (all profiles)"
-    $i++; Clean-BrowserCaches
+    Clean-BrowserCaches
 
     Write-SectionHeader "4/$steps" "Crash Dumps and Error Reports"
-    $i++; Clean-CrashDumps
+    Clean-CrashDumps
 
-    Write-SectionHeader "5/$steps" "Thumbnail and Icon Cache"
-    $i++; Clean-ThumbnailIconCache
+    Write-SectionHeader "5/$steps" "Recent Files List"
+    Clean-RecentFiles
 
-    Write-SectionHeader "6/$steps" "DirectX Shader Cache"
-    $i++; Clean-DirectXShaderCache
+    Write-SectionHeader "6/$steps" "Temp Internet Files"
+    Clean-TempInternetFiles
 
-    Write-SectionHeader "7/$steps" "Recent Files List"
-    $i++; Clean-RecentFiles
+    Write-SectionHeader "7/$steps" "Downloaded Program Files"
+    Clean-DownloadedProgramFiles
 
-    Write-SectionHeader "8/$steps" "Temp Internet Files"
-    $i++; Clean-TempInternetFiles
+    Write-SectionHeader "8/$steps" "DNS Cache Flush"
+    Invoke-DNSFlush
 
-    Write-SectionHeader "9/$steps" "Downloaded Program Files"
-    $i++; Clean-DownloadedProgramFiles
-
-    Write-SectionHeader "10/$steps" "DNS Cache Flush"
-    $i++; Invoke-DNSFlush
-
-    Write-SectionHeader "11/$steps" "Clipboard and Notification DB"
-    $i++; Clear-ClipboardData; Clean-NotificationDB
+    Write-SectionHeader "9/$steps" "Clipboard and Notification DB"
+    Clear-ClipboardData; Clean-NotificationDB
 }
 
 function Invoke-DeepClean {
     # Run Quick first
     Invoke-QuickClean
 
-    $deepSteps = 16
-    $i = 0
+    $steps = 12
 
     Write-Host ""
     Write-Host "  ==========================================================" -ForegroundColor Yellow
     Write-Host "   DEEP CLEAN -- Weekly Thorough Cleanup" -ForegroundColor Yellow
     Write-Host "  ==========================================================" -ForegroundColor Yellow
 
-    Write-SectionHeader "D1/$deepSteps" "Prefetch Files"
-    $i++; Clean-PrefetchFiles
+    Write-SectionHeader "D1/$steps" "Windows Update Cache"
+    Clean-WindowsUpdateCache
 
-    Write-SectionHeader "D2/$deepSteps" "Windows Update Cache"
-    $i++; Clean-WindowsUpdateCache
+    Write-SectionHeader "D2/$steps" "Delivery Optimization"
+    Clean-DeliveryOptimization
 
-    Write-SectionHeader "D3/$deepSteps" "Delivery Optimization"
-    $i++; Clean-DeliveryOptimization
+    Write-SectionHeader "D3/$steps" "Windows Log Files"
+    Clean-WindowsLogs
 
-    Write-SectionHeader "D4/$deepSteps" "Windows Log Files"
-    $i++; Clean-WindowsLogs
+    Write-SectionHeader "D4/$steps" "Memory Dumps"
+    Clean-MemoryDumps
 
-    Write-SectionHeader "D5/$deepSteps" "Memory Dumps"
-    $i++; Clean-MemoryDumps
+    Write-SectionHeader "D5/$steps" "Recycle Bin"
+    Clean-RecycleBin
 
-    Write-SectionHeader "D6/$deepSteps" "Recycle Bin"
-    $i++; Clean-RecycleBin
+    Write-SectionHeader "D6/$steps" "Windows Store Cache"
+    Clean-WindowsStoreCache
 
-    Write-SectionHeader "D7/$deepSteps" "Font Cache"
-    $i++; Clean-FontCache
+    Write-SectionHeader "D7/$steps" "BITS Transfer Cache"
+    Clean-BITSCache
 
-    Write-SectionHeader "D8/$deepSteps" "Windows Store Cache"
-    $i++; Clean-WindowsStoreCache
+    Write-SectionHeader "D8/$steps" "Developer Tool Caches"
+    Clean-DeveloperCaches
 
-    Write-SectionHeader "D9/$deepSteps" "Windows Defender Scan Data"
-    $i++; Clean-DefenderScanData
+    Write-SectionHeader "D9/$steps" "AI and CLI Tool Caches"
+    Clean-AICliCaches
 
-    Write-SectionHeader "D10/$deepSteps" "BITS Transfer Cache"
-    $i++; Clean-BITSCache
+    Write-SectionHeader "D10/$steps" "Application Caches"
+    Clean-ApplicationCaches
 
-    Write-SectionHeader "D11/$deepSteps" "Developer Tool Caches"
-    $i++; Clean-DeveloperCaches
+    Write-SectionHeader "D11/$steps" "Print Spooler Queue"
+    Clean-PrintSpoolerQueue
 
-    Write-SectionHeader "D12/$deepSteps" "AI and CLI Tool Caches"
-    $i++; Clean-AICliCaches
-
-    Write-SectionHeader "D13/$deepSteps" "Application Caches"
-    $i++; Clean-ApplicationCaches
-
-    Write-SectionHeader "D14/$deepSteps" "GPU Shader Caches"
-    $i++; Clean-GPUShaderCaches
-
-    Write-SectionHeader "D15/$deepSteps" "Print Spooler Queue"
-    $i++; Clean-PrintSpoolerQueue
-
-    Write-SectionHeader "D16/$deepSteps" "SSD TRIM Optimization"
-    $i++; Invoke-SSDTrim
+    Write-SectionHeader "D12/$steps" "SSD TRIM Optimization"
+    Invoke-SSDTrim
 }
 
 function Invoke-FullClean {
     # Run Deep first (which includes Quick)
     Invoke-DeepClean
 
-    $fullSteps = 8
+    $steps = 13
 
     Write-Host ""
     Write-Host "  ==========================================================" -ForegroundColor Red
-    Write-Host "   FULL CLEAN -- Monthly Deep System Clean" -ForegroundColor Red
+    Write-Host "   FULL CLEAN -- Repair and Reset (only when necessary)" -ForegroundColor Red
     Write-Host "  ==========================================================" -ForegroundColor Red
 
-    Write-SectionHeader "F1/$fullSteps" "DISM Component Cleanup"
+    # Steps F1-F5 reset caches that make Windows fast. Windows rebuilds them, but
+    # the first starts after this are slower. Do not move them to Quick or Deep.
+    Write-SectionHeader "F1/$steps" "Prefetch Files"
+    Clean-PrefetchFiles
+
+    Write-SectionHeader "F2/$steps" "Thumbnail and Icon Cache"
+    Clean-ThumbnailIconCache
+
+    Write-SectionHeader "F3/$steps" "Font Cache"
+    Clean-FontCache
+
+    Write-SectionHeader "F4/$steps" "DirectX and GPU Shader Caches"
+    Clean-DirectXShaderCache; Clean-GPUShaderCaches
+
+    Write-SectionHeader "F5/$steps" "Windows Defender Scan Data"
+    Clean-DefenderScanData
+
+    Write-SectionHeader "F6/$steps" "DISM Component Cleanup"
     Invoke-DISMCleanup
 
-    Write-SectionHeader "F2/$fullSteps" "Event Log Cleanup"
+    Write-SectionHeader "F7/$steps" "Event Log Cleanup"
     Clean-EventLogs
 
-    Write-SectionHeader "F3/$fullSteps" "Windows.old Folder"
+    Write-SectionHeader "F8/$steps" "Windows.old Folder"
     Clean-WindowsOld
 
-    Write-SectionHeader "F4/$fullSteps" "Windows Upgrade Leftovers"
+    Write-SectionHeader "F9/$steps" "Windows Upgrade Leftovers"
     Clean-WindowsUpgradeLeftovers
 
-    Write-SectionHeader "F5/$fullSteps" "Installer Patch Cache"
+    Write-SectionHeader "F10/$steps" "Installer Patch Cache"
     Clean-InstallerPatchCache
 
-    Write-SectionHeader "F6/$fullSteps" "Windows Disk Cleanup (automated)"
+    Write-SectionHeader "F11/$steps" "Windows Disk Cleanup (automated)"
     Invoke-CleanmgrAutomated
 
-    Write-SectionHeader "F7/$fullSteps" "Old Restore Points"
+    Write-SectionHeader "F12/$steps" "Old Restore Points"
     Clean-OldRestorePoints
 
-    Write-SectionHeader "F8/$fullSteps" "System File Checker"
+    Write-SectionHeader "F13/$steps" "System File Checker"
     Invoke-SystemFileCheck
 
     # Explorer restart at the very end of Full mode
@@ -1534,7 +1676,7 @@ function Invoke-FullClean {
 function Show-CompletionReport {
     $endTime = Get-Date
     $duration = $endTime - $Script:StartTime
-    $driveFreeAfter = (Get-PSDrive C).Free
+    $driveFreeAfter = (Get-PSDrive $Script:SysDrive).Free
     $actualFreed = $driveFreeAfter - $Script:DriveFreeBefore
 
     # Build the category breakdown
@@ -1543,14 +1685,18 @@ function Show-CompletionReport {
     Write-Host ""
     Write-Host ""
     Write-Host "  +==============================================================+" -ForegroundColor Green
-    Write-Host "  |               CLEANING COMPLETE -- REPORT                    |" -ForegroundColor Green
+    if ($DryRun) {
+        Write-Host "  |               PREVIEW -- NOTHING WAS DELETED                 |" -ForegroundColor Magenta
+    } else {
+        Write-Host "  |               CLEANING COMPLETE -- REPORT                    |" -ForegroundColor Green
+    }
     Write-Host "  +==============================================================+" -ForegroundColor Green
     Write-Host "  |                                                              |" -ForegroundColor Green
     Write-Host "  |  " -ForegroundColor Green -NoNewline
     Write-Host "Mode     : $($Mode.PadRight(48))" -ForegroundColor White -NoNewline
     Write-Host "|" -ForegroundColor Green
     Write-Host "  |  " -ForegroundColor Green -NoNewline
-    Write-Host "Duration : $("$($duration.Minutes)m $($duration.Seconds)s".PadRight(48))" -ForegroundColor White -NoNewline
+    Write-Host "Duration : $("$(Format-Duration $duration)".PadRight(48))" -ForegroundColor White -NoNewline
     Write-Host "|" -ForegroundColor Green
     Write-Host "  |  " -ForegroundColor Green -NoNewline
     Write-Host "Started  : $($Script:StartTime.ToString("HH:mm:ss").PadRight(48))" -ForegroundColor White -NoNewline
@@ -1574,7 +1720,8 @@ function Show-CompletionReport {
     Write-Host "  |  " -ForegroundColor Green -NoNewline
     $actualStr = Format-Size ([math]::Max(0, $actualFreed))
     $measuredStr = Format-Size $Script:TotalBytesFreed
-    Write-Host ("Freed    : " + "$actualStr (measured: $measuredStr)".PadRight(48)) -ForegroundColor White -NoNewline
+    $freedLine = if ($DryRun) { "0 B (a real run frees up to $measuredStr)" } else { "$actualStr (measured: $measuredStr)" }
+    Write-Host ("Freed    : " + $freedLine.PadRight(48)) -ForegroundColor White -NoNewline
     Write-Host "|" -ForegroundColor Green
     Write-Host "  |                                                              |" -ForegroundColor Green
 
@@ -1609,9 +1756,9 @@ function Show-CompletionReport {
 
     # Recommendation
     $nextRec = switch ($Mode) {
-        "Quick" { "Run Quick daily, Deep weekly, Full monthly" }
-        "Deep"  { "Run Deep weekly, Full monthly" }
-        "Full"  { "Run Full monthly, Quick/Deep in between" }
+        "Quick" { "Run Deep once a week" }
+        "Deep"  { "Run this once a week" }
+        "Full"  { "Full is for problems only. Run Deep once a week" }
     }
 
     Write-Host "  +--------------------------------------------------------------+" -ForegroundColor Green
@@ -1625,7 +1772,8 @@ function Show-CompletionReport {
     Write-Host ("  No passwords or settings deleted".PadRight(56)) -ForegroundColor Gray -NoNewline
     Write-Host "|" -ForegroundColor Green
     Write-Host "  |  " -ForegroundColor Green -NoNewline
-    Write-Host ("  All services restarted safely".PadRight(56)) -ForegroundColor Gray -NoNewline
+    $serviceLine = if ($Script:ServiceFailed) { "  A service did not restart - see WARNINGS" } else { "  All services restarted safely" }
+    Write-Host ($serviceLine.PadRight(56)) -ForegroundColor Gray -NoNewline
     Write-Host "|" -ForegroundColor Green
     Write-Host "  |                                                              |" -ForegroundColor Green
     Write-Host "  |  " -ForegroundColor Green -NoNewline
@@ -1640,12 +1788,12 @@ function Show-CompletionReport {
 
     # Write final summary to log
     Write-Log "============================================"
-    Write-Log "CLEANING COMPLETE"
+    Write-Log $(if ($DryRun) { "PREVIEW COMPLETE - NOTHING WAS DELETED" } else { "CLEANING COMPLETE" })
     Write-Log "Mode     : $Mode"
-    Write-Log "Duration : $($duration.Minutes)m $($duration.Seconds)s"
+    Write-Log "Duration : $(Format-Duration $duration)"
     Write-Log "Disk Free Before : $freeBeforeStr"
     Write-Log "Disk Free After  : $freeAfterStr"
-    Write-Log "Space Freed      : $actualStr (measured: $measuredStr)"
+    Write-Log "Space Freed      : $freedLine"
     Write-Log "============================================"
     Write-Log ""
     Write-Log "Category Breakdown:"
@@ -1657,6 +1805,140 @@ function Show-CompletionReport {
         Write-Log "Errors/Warnings:"
         foreach ($err in $Script:Errors) { Write-Log "  $err" "WARN" }
     }
+}
+
+# ============================================================================
+# HEALTH REPORT (read-only: what else makes this laptop slow)
+# ============================================================================
+
+function Get-EnabledStartupApps {
+    <# Names of the apps that start with Windows and are not disabled in Task Manager. #>
+    $approved = "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+    $run = "Microsoft\Windows\CurrentVersion\Run"
+    $sources = @(
+        @{ Run = "HKCU:\SOFTWARE\$run";             Approved = "HKCU:\$approved\Run" },
+        @{ Run = "HKLM:\SOFTWARE\$run";             Approved = "HKLM:\$approved\Run" },
+        @{ Run = "HKLM:\SOFTWARE\WOW6432Node\$run"; Approved = "HKLM:\$approved\Run32" },
+        @{ Dir = [Environment]::GetFolderPath('Startup');       Approved = "HKCU:\$approved\StartupFolder" },
+        @{ Dir = [Environment]::GetFolderPath('CommonStartup'); Approved = "HKLM:\$approved\StartupFolder" }
+    )
+    foreach ($src in $sources) {
+        $names = @()
+        if ($src.Run) {
+            $key = Get-Item $src.Run -ErrorAction SilentlyContinue
+            if ($key) { $names = @($key.GetValueNames() | Where-Object { $_ }) }
+        } elseif ($src.Dir) {
+            $names = @((Get-ChildItem -LiteralPath $src.Dir -File -ErrorAction SilentlyContinue).Name)
+        }
+        $state = Get-Item $src.Approved -ErrorAction SilentlyContinue
+        foreach ($name in $names) {
+            if (-not $name) { continue }
+            # An odd first byte means that the user disabled the app. No record means enabled.
+            $flag = if ($state) { $state.GetValue($name) } else { $null }
+            if ($flag -and ($flag[0] -band 1)) { continue }
+            [IO.Path]::GetFileNameWithoutExtension($name)
+        }
+    }
+}
+
+function Test-RestartPending {
+    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") -or
+           (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")
+}
+
+function Get-SystemDisk {
+    $number = (Get-Partition -DriveLetter $Script:SysDrive -ErrorAction Stop).DiskNumber
+    return Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.DeviceId -eq "$number" } | Select-Object -First 1
+}
+
+function Show-HealthReport {
+    Write-SectionHeader "HEALTH" "What else can make this laptop slow (nothing is changed)"
+    $tips = 0
+
+    # Free space
+    try {
+        $disk = Get-PSDrive $Script:SysDrive
+        $pct = [math]::Round(100 * $disk.Free / ($disk.Used + $disk.Free))
+        if ($pct -lt 15) {
+            $tips++
+            Write-Status "Drive $($Script:SysDrive) is almost full: $pct% free. Move or delete large files" "WARN"
+            $downloads = Get-FolderSize (Join-Path $env:USERPROFILE "Downloads")
+            Write-Status "Your Downloads folder uses $(Format-Size $downloads)" "INFO"
+            $old = Join-Path $env:SystemDrive "Windows.old"
+            if (Test-Path $old) { Write-Status "Windows.old exists. Settings > System > Storage > Temporary files can remove it" "INFO" }
+        } else {
+            Write-Status "Free space is good: $pct%" "INFO"
+        }
+    } catch {}
+
+    # Startup apps
+    try {
+        $apps = @(Get-EnabledStartupApps | Select-Object -Unique)
+        if ($apps.Count -gt 5) {
+            $tips++
+            Write-Status "$($apps.Count) apps start with Windows. Ctrl+Shift+Esc > Startup apps: disable those you do not need" "WARN"
+            Write-Status "They are: $($apps -join ', ')" "INFO"
+        } else {
+            Write-Status "Startup apps are few: $($apps.Count)" "INFO"
+        }
+    } catch {}
+
+    # Restart
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $days = [math]::Floor(((Get-Date) - $os.LastBootUpTime).TotalDays)
+        if (Test-RestartPending) {
+            $tips++
+            Write-Status "Windows needs a restart to complete an update. Use Start > Power > Restart" "WARN"
+        } elseif ($days -ge 7) {
+            $tips++
+            Write-Status "No restart for $days days. Use Start > Power > Restart (not Shut down)" "WARN"
+        } else {
+            Write-Status "Last restart was $days day(s) ago" "INFO"
+        }
+
+        # Memory
+        $ram = [math]::Round(100 - 100 * $os.FreePhysicalMemory / $os.TotalVisibleMemorySize)
+        if ($ram -ge 85) {
+            $tips++
+            $top = Get-Process | Group-Object ProcessName | ForEach-Object {
+                [PSCustomObject]@{ Name = $_.Name; Bytes = [long]($_.Group | Measure-Object WorkingSet64 -Sum).Sum }
+            } | Sort-Object Bytes -Descending | Select-Object -First 3
+            $list = ($top | ForEach-Object { "$($_.Name) $(Format-Size $_.Bytes)" }) -join ', '
+            Write-Status "Memory is $ram% full. Largest: $list" "WARN"
+        } else {
+            Write-Status "Memory use is $ram%" "INFO"
+        }
+    } catch {}
+
+    # Drive type and health
+    try {
+        $phys = Get-SystemDisk
+        if ($phys.HealthStatus -and $phys.HealthStatus -ne "Healthy") {
+            $tips++
+            Write-Status "The drive reports '$($phys.HealthStatus)'. Make a backup of your files now" "WARN"
+        }
+        if ($phys.MediaType -eq "HDD") {
+            $tips++
+            Write-Status "Windows is on a hard disk. An SSD is the largest speed upgrade for this laptop" "WARN"
+        }
+    } catch {}
+
+    # Elevation with a different account cleans that account, not the signed-in user
+    try {
+        $session = (Get-Process -Id $PID).SessionId
+        $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" -ErrorAction Stop | Select-Object -First 1
+        if ($shell) {
+            $owner = (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid -ErrorAction Stop).Sid
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            if ($owner -and $owner -ne $me) {
+                $tips++
+                Write-Status "A different administrator account ran this. It did not clean the personal caches of the signed-in user" "WARN"
+            }
+        }
+    } catch {}
+
+    if ($tips -eq 0) { Write-Status "No other cause of slowness found" "INFO" }
 }
 
 # ============================================================================
@@ -1701,7 +1983,7 @@ function Show-Disclaimer {
 }
 
 function Close-WithCountdown {
-    param([int]$Seconds = 8, [bool]$HadError = $false)
+    param([int]$Seconds = 60, [bool]$HadError = $false)
     Write-Host ""
     if ($HadError) {
         Write-Host "  Something went wrong above. Press any key to close..." -ForegroundColor Yellow -NoNewline
@@ -1736,7 +2018,7 @@ try {
 
     Write-Host "  Running " -NoNewline
     $modeColor = switch ($Mode) { "Quick" { "Green" } "Deep" { "Yellow" } "Full" { "Red" } }
-    Write-Host "$($Mode.ToUpper()) CLEAN" -ForegroundColor $modeColor -NoNewline
+    Write-Host "$($Mode.ToUpper()) CLEAN$(if ($DryRun) { ' PREVIEW' })" -ForegroundColor $modeColor -NoNewline
     Write-Host " automatically ..." -ForegroundColor DarkGray
     Write-Host "  Log: $Script:LogFile" -ForegroundColor DarkGray
 
@@ -1750,6 +2032,7 @@ try {
     }
 
     Show-CompletionReport
+    Show-HealthReport
 
 } catch {
     $Script:HadError = $true
@@ -1758,5 +2041,5 @@ try {
     Write-Host "  Line: $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Red
     Write-Log "CRITICAL ERROR: $($_.Exception.Message)" "FAIL"
 } finally {
-    Close-WithCountdown -Seconds 8 -HadError $Script:HadError
+    Close-WithCountdown -HadError $Script:HadError
 }
