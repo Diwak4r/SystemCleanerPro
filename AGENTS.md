@@ -1,21 +1,29 @@
-# SystemCleanerPro — Autonomous Agent Working Agreement
+# SystemCleanerPro: agent rules
 
-You are an expert Windows System Administrator and PowerShell developer. You are maintaining an open-source, lightweight Windows system cache cleaner.
+A small, open-source alternative to CCleaner and BleachBit. Safety comes before speed.
 
-## Business Context & Vision
-This is an alternative to tools like CCleaner or BleachBit. We aim for transparency, safety, and speed.
-The tool operates by directly deleting cache and temporary files securely using PowerShell.
+## Safety rules
+- Keep the `Test-Path` checks and the `try/catch` blocks around `Remove-Item`.
+- Use `-ErrorAction Stop` in each `try` block. A locked file must not stop the script.
+- Never delete from System32, WinSxS, registry hives, credentials, or boot files.
+- Do not change `SystemCleaner.bat` without a request. It does the administrator elevation.
 
-## Non-negotiables & Guardrails
-- **Safety First:** You must NEVER remove the `Test-Path` safety checks or the `try/catch` wrappers around `Remove-Item`.
-- **System Integrity:** NEVER delete from System32, WinSxS, registry hives, credentials, or boot files. 
-- **User Intent:** ALWAYS use `-ErrorAction Stop` inside the `try` blocks so that if a file is locked or in use, it silently bypasses it without breaking the script.
-- **Dry-Run Friendly:** Any new cleaning function you add must support the `-DryRun` feature constraint. Do not perform destructive actions if `$DryRun` is `$true`.
+## Facts
+- Modes: `-Mode Quick`, `Deep`, or `Full`. PowerShell 5.1 or later.
+- `build.ps1` puts the launcher and the cleaner into one file: `dist\SystemCleanerPro.bat`. Do not edit that file. Build again after each change.
+- Do not move Prefetch, thumbnail, font, shader, or Defender resets into Quick or Deep. They make Windows slower.
+- `Show-HealthReport` is read-only.
+- Logs go to `Desktop\CleanerLogs`.
+- `-DryRun` shows a preview and deletes nothing. A run without it deletes real files. Do not do that as a test without approval.
+- Delete through `Remove-Target`. It obeys `-DryRun` and skips locked items. In steps that cannot have a preview, call `Skip-InDryRun` first.
 
-## Preferred Automated Enhancements (To-Do list for Bots)
-1. Add deeper scanning for browser paths (e.g., Arc Browser, custom Chrome profile paths).
-2. Integrate a progress bar (`Write-Progress`) for the `Deep` and `Full` execution modes.
-3. Optimize the size measurement functions (`Get-FolderSize`) to run asynchronously or using faster .NET `[System.IO.DirectoryInfo]` methods.
-4. Keep the `.bat` wrapper exactly as it is, as it handles the Administrative auto-elevation perfectly.
+## Checks
+Parse the script without a run:
 
-When submitting PRs, summarize the size performance and note exactly what paths were introduced.
+    powershell -NoProfile -Command "$e=$null; [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\SystemCleaner.ps1),[ref]$null,[ref]$e); $e"
+
+## Backlog (confirm against the code first)
+- More browser paths, for example Arc and custom Chrome profiles.
+- Faster size measurement in `Get-FolderSize`.
+
+In each pull request, list the new paths and the space that they free.

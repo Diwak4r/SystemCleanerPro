@@ -5,13 +5,25 @@
 :: Double-click to run. No manual right-click needed.
 :: ============================================================================
 
+setlocal
+set "SCP_SELF=%~f0"
+set "SCP_ARGS=%*"
+
 :: Check for Admin privileges
-net session >nul 2>&1
+fltmc >nul 2>&1
+if %errorLevel% equ 0 goto :admin
+
+echo Requesting Administrator privileges...
+powershell -NoProfile -Command "$p=@{FilePath=$env:SCP_SELF;Verb='RunAs'}; if($env:SCP_ARGS){$p.ArgumentList=$env:SCP_ARGS}; try{Start-Process @p -ErrorAction Stop}catch{exit 1}"
 if %errorLevel% neq 0 (
-    echo Requesting Administrator privileges...
-    powershell -Command "Start-Process -Verb RunAs -FilePath '%~f0' -ArgumentList '%*'"
-    exit /b
+    echo.
+    echo  The cleaner needs Administrator permission. Nothing was cleaned.
+    echo  Start it again and select Yes.
+    pause
 )
+exit /b
+
+:admin
 
 :: Set window title
 title System Cleaner Pro
